@@ -1,4 +1,8 @@
+
 {
-  "rss_url": "https://stbstalker.alaaeldinee.com/feeds/posts/default?alt=json&max-results=500",
+  "rss_urls": [
+    "https://stbstalker.alaaeldinee.com/feeds/posts/default?alt=json&max-results=500",
+    "https://rsshub.app/telegram/channel/StbEmucodesStalkerPortal"
+  ],
   "enabled": true
 }
