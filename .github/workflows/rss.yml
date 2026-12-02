@@ -24,7 +24,7 @@ jobs:
       - name: Read RSS and update data
         run: |
           python - <<'PY'
-          import json, re, urllib.request
+          import json, re, urllib.request, time
           from datetime import datetime, timezone
 
           with open("rss_source.json", "r", encoding="utf-8") as f:
@@ -44,13 +44,11 @@ jobs:
           known = {item.get("guid") or item.get("link") for item in old_items if item.get("guid") or item.get("link")}
           new_items = []
 
-          # دعم القائمة الجديدة rss_urls أو القديمة rss_url
           urls = config.get("rss_urls", [])
           if not urls and config.get("rss_url"):
               urls = [config["rss_url"]]
 
           for url in urls:
-              # إذا كان الرابط تابع للتيليغرام
               if "telegram" in url.lower() or "t.me" in url.lower():
                   channel = "StbEmucodesStalkerPortal"
                   if "/telegram/channel/" in url:
@@ -61,41 +59,68 @@ jobs:
                       channel = url.split("t.me/")[-1].split("/")[0].split("?")[0]
                   
                   try:
-                      tg_url = f"https://t.me/s/{channel}"
-                      req_tg = urllib.request.Request(
-                          tg_url,
-                          headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-                      )
-                      with urllib.request.urlopen(req_tg, timeout=25) as resp:
-                          html = resp.read().decode("utf-8", errors="replace")
+                      print(f"Fetching Telegram channel: {channel} with pagination...")
+                      current_before = None
+                      max_pages = 25  # جلب حتى 500 منشور من القناة
 
-                      chunks = html.split('data-post="')[1:]
-                      for c in chunks:
-                          post_id = c.split('"')[0]
-                          time_m = re.search(r'<time[^>]*datetime="([^"]+)"', c)
-                          text_m = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', c, re.DOTALL)
-                          if not text_m:
-                              continue
-                          date = time_m.group(1) if time_m else datetime.now(timezone.utc).isoformat()
-                          content = text_m.group(1)
-                          link = f"https://t.me/{post_id}"
-                          guid = f"telegram:{post_id}"
+                      for page in range(max_pages):
+                          tg_url = f"https://t.me/s/{channel}"
+                          if current_before:
+                              tg_url += f"?before={current_before}"
+                          
+                          req_tg = urllib.request.Request(
+                              tg_url,
+                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                          )
+                          try:
+                              with urllib.request.urlopen(req_tg, timeout=20) as resp:
+                                  html = resp.read().decode("utf-8", errors="replace")
+                              
+                              chunks = html.split('data-post="')[1:]
+                              if not chunks:
+                                  break
+                              
+                              lowest_num = None
+                              for c in chunks:
+                                  post_id = c.split('"')[0]
+                                  num_part = post_id.split('/')[-1]
+                                  if num_part.isdigit():
+                                      num = int(num_part)
+                                      if lowest_num is None or num < lowest_num:
+                                          lowest_num = num
+                                  
+                                  time_m = re.search(r'<time[^>]*datetime="([^"]+)"', c)
+                                  text_m = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', c, re.DOTALL)
+                                  if not text_m:
+                                      continue
+                                  date = time_m.group(1) if time_m else datetime.now(timezone.utc).isoformat()
+                                  content = text_m.group(1)
+                                  link = f"https://t.me/{post_id}"
+                                  guid = f"telegram:{post_id}"
 
-                          if "http" in content and any(sep in content for sep in [":", "-"]):
-                              if guid not in known:
-                                  new_items.append({
-                                      "title": f"Telegram - {post_id.split('/')[-1]}",
-                                      "link": link,
-                                      "guid": guid,
-                                      "date": date,
-                                      "description": content
-                                  })
-                                  known.add(guid)
-                      print("Telegram fetched successfully.")
+                                  if "http" in content and any(sep in content for sep in [":", "-"]):
+                                      if guid not in known:
+                                          new_items.append({
+                                              "title": f"Telegram - {post_id.split('/')[-1]}",
+                                              "link": link,
+                                              "guid": guid,
+                                              "date": date,
+                                              "description": content
+                                          })
+                                          known.add(guid)
+                              
+                              if lowest_num is None or lowest_num == current_before:
+                                  break
+                              current_before = lowest_num
+                              time.sleep(0.15)
+                          except Exception as err:
+                              print(f"Telegram page {page+1} error: {err}")
+                              break
+
+                      print(f"Telegram fetched: {len(new_items)} items added.")
                   except Exception as e:
                       print(f"Telegram error: {e}")
 
-              # إذا كان الرابط للموقع القديم (Blogger JSON)
               else:
                   try:
                       req_b = urllib.request.Request(
@@ -132,11 +157,12 @@ jobs:
                       print(f"Blogger error: {e}")
 
           if new_items:
-              data["items"] = (new_items + old_items)[:500]
+              # الحفاظ على 900 منشور باش ما يتجاوزش حد التطبيق
+              data["items"] = (new_items + old_items)[:900]
               data["last_updated"] = datetime.now(timezone.utc).isoformat()
               with open("rss_data.json", "w", encoding="utf-8") as f:
                   json.dump(data, f, ensure_ascii=False, indent=2)
-              print(f"Added {len(new_items)} new items.")
+              print(f"Total items in rss_data.json: {len(data['items'])}")
           else:
               print("No new items found.")
           PY
@@ -147,7 +173,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add rss_data.json
           if ! git diff --cached --quiet; then
-            git commit -m "Update RSS data from multiple sources"
+            git commit -m "Update RSS data with Telegram pagination"
             git push
           else
             echo "No changes to save."
