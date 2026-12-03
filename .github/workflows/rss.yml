@@ -122,43 +122,63 @@ jobs:
                       print(f"Telegram error: {e}")
 
               else:
+                  # جلب صفحات الموقع القديم (Blogger) بالترقيم
                   try:
-                      req_b = urllib.request.Request(
-                          url,
-                          headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-                      )
-                      with urllib.request.urlopen(req_b, timeout=25) as resp:
-                          raw_body = resp.read().decode("utf-8", errors="replace")
+                      print("Fetching Blogger posts with pagination...")
+                      base_clean_url = url.split("?")[0]
+                      start_index = 1
+                      max_site_pages = 10  # يجلب حتى 1000+ منشور من الموقع
                       
-                      b_data = json.loads(raw_body)
-                      for entry in b_data.get("feed", {}).get("entry", []):
-                          title = entry.get("title", {}).get("$t", "")
-                          link = ""
-                          for l in entry.get("link", []):
-                              if l.get("rel") == "alternate":
-                                  link = l.get("href", "")
+                      for page in range(max_site_pages):
+                          p_url = f"{base_clean_url}?alt=json&start-index={start_index}&max-results=150"
+                          req_b = urllib.request.Request(
+                              p_url,
+                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                          )
+                          try:
+                              with urllib.request.urlopen(req_b, timeout=25) as resp:
+                                  raw_body = resp.read().decode("utf-8", errors="replace")
+                              
+                              b_data = json.loads(raw_body)
+                              entries = b_data.get("feed", {}).get("entry", [])
+                              if not entries:
                                   break
-                          content = entry.get("content", {}).get("$t", "")
-                          guid = entry.get("id", {}).get("$t", "")
-                          date = entry.get("published", {}).get("$t", "")
 
-                          key = guid or link
-                          if key and key not in known:
-                              new_items.append({
-                                  "title": title,
-                                  "link": link,
-                                  "guid": guid,
-                                  "date": date,
-                                  "description": content
-                              })
-                              known.add(key)
-                      print("Blogger fetched successfully.")
+                              for entry in entries:
+                                  title = entry.get("title", {}).get("$t", "")
+                                  link = ""
+                                  for l in entry.get("link", []):
+                                      if l.get("rel") == "alternate":
+                                          link = l.get("href", "")
+                                          break
+                                  content = entry.get("content", {}).get("$t", "")
+                                  guid = entry.get("id", {}).get("$t", "")
+                                  date = entry.get("published", {}).get("$t", "")
+
+                                  key = guid or link
+                                  if key and key not in known:
+                                      new_items.append({
+                                          "title": title,
+                                          "link": link,
+                                          "guid": guid,
+                                          "date": date,
+                                          "description": content
+                                      })
+                                      known.add(key)
+
+                              start_index += len(entries)
+                              time.sleep(0.1)
+                          except Exception as err:
+                              print(f"Blogger page {page+1} error: {err}")
+                              break
+
+                      print(f"Blogger finished. Added items so far: {len(new_items)}")
                   except Exception as e:
                       print(f"Blogger error: {e}")
 
           if new_items:
-              # الحفاظ على 900 منشور باش ما يتجاوزش حد التطبيق
-              data["items"] = (new_items + old_items)[:900]
+              # الحفاظ على أحدث 1500 منشور
+              data["items"] = (new_items + old_items)[:1500]
               data["last_updated"] = datetime.now(timezone.utc).isoformat()
               with open("rss_data.json", "w", encoding="utf-8") as f:
                   json.dump(data, f, ensure_ascii=False, indent=2)
@@ -173,7 +193,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add rss_data.json
           if ! git diff --cached --quiet; then
-            git commit -m "Update RSS data with Telegram pagination"
+            git commit -m "Update RSS data with Blogger pagination"
             git push
           else
             echo "No changes to save."
