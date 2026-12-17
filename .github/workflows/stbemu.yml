@@ -1,0 +1,49 @@
+name: STBEMU Portals Update
+on:
+  schedule:
+    - cron: "15,45 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update-stbemu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Build stbemu_portals.json
+        run: python build_stbemu_portals.py
+      - name: Encrypt stbemu_portals.json
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          if [ -z "$DATA_KEY" ]; then echo "No DATA_KEY, skip encryption"; exit 0; fi
+          pip install --quiet cryptography
+          python - <<'PY'
+          import os, base64
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          key = base64.b64decode(os.environ["DATA_KEY"])
+          f = "stbemu_portals.json"
+          data = open(f, "rb").read()
+          if not data.startswith(b"ENC1:"):
+              iv = os.urandom(12)
+              ct = AESGCM(key).encrypt(iv, data, None)
+              open(f, "wb").write(b"ENC1:" + base64.b64encode(iv + ct))
+              print("encrypted", f)
+          PY
+      - name: Save changes to GitHub
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stbemu_portals.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update stbemu_portals.json"
+            git pull --rebase || true
+            git push
+          else
+            echo "No changes to save."
+          fi
