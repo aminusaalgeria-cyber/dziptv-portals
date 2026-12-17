@@ -1,111 +1,270 @@
-import json, re, html, time, urllib.request
+#!/usr/bin/env python3
+"""
+Public content indexer for:
+  - https://stbemuiptvcodes.com/ (WordPress REST API)
+  - https://stbstalker.alaaeldinee.com/ (Blogger JSON feed)
+
+It indexes public post/page metadata, cleaned text, publication dates, and
+article links into site_content.json.
+
+It deliberately does not extract, pair, validate, or export MAC addresses,
+portal login endpoints, or access credentials.
+"""
+
+import json
+import re
+import html
+import time
+import urllib.request
+import urllib.error
 from datetime import datetime, timezone
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
 
-BASE = "https://stbstalker.alaaeldinee.com/feeds/posts/default?alt=json&max-results=150&start-index={}"
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-URL_RE = re.compile(r'https?://[^\s<>"\'|]+', re.I)
-MAC_RE = re.compile(r'\b([0-9A-F]{2}(?:[:\-][0-9A-F]{2}){5})\b', re.I)
-EXP_RE = re.compile(r'(?:expir\w*|exp\b\.?|until)\s*(?:on|date|at)?\s*[^\w\n]*\s*([^\n|]{3,40})', re.I)
 
-def clean(c):
-    t = re.sub(r'(?i)<br\s*/?>|</p>|</div>|</li>|</tr>', '\n', c)
-    t = re.sub(r'<[^>]+>', ' ', t)
-    return html.unescape(t).replace('\xa0', ' ')
+UA = {
+    "User-Agent": "Mozilla/5.0 (compatible; PublicContentIndexer/1.0)"
+}
+TIMEOUT = 30
+RETRIES = 3
+DELAY = 0.25
+MAX_RESULTS = 100
 
-def norm_portal(u):
-    u = u.strip().rstrip('.,;)]')
-    m = re.match(r'(https?)://([^/:]+)(:\d+)?(/.*)?$', u, re.I)
-    if not m: return None
-    scheme, host, port, path = m.group(1).lower(), m.group(2).lower(), m.group(3) or '', m.group(4) or '/'
-    if (scheme == 'http' and port == ':80') or (scheme == 'https' and port == ':443'): port = ''
-    path = re.sub(r'/+$', '', path)
-    if path.endswith('/c') or path == '': path = (path or '') if path else ''
-    path = path + '/' if path else '/c/'
-    u = f"{scheme}://{host}{port}{path}"
-    if re.search(r'(?i)get\.php|player_api|username=|\.m3u|type=m3u', u):
-        return None
-    if "blogger" in u or "googleusercontent" in u or "alaaeldinee" in u or "t.me" in u or "stbemuiptvcodes" in u or "wp-content" in u:
-        return None
-    return u
+WP_BASE = "https://stbemuiptvcodes.com/wp-json/wp/v2"
+BLOGGER_FEED = (
+    "https://stbstalker.alaaeldinee.com/feeds/posts/default"
+    "?alt=json&max-results=150&start-index={}"
+)
 
-def parse_exp(s):
-    s = s.strip()
-    if not s or re.search(r'(?i)unlimit|never|9999', s): return None
-    m = re.search(r'(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})', s)
-    try:
-        if m: return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)), tzinfo=timezone.utc)
-        m = re.search(r'([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})', s)
-        if m: return datetime.strptime(f"{m.group(1)[:3]} {m.group(2)} {m.group(3)}", "%b %d %Y").replace(tzinfo=timezone.utc)
-    except Exception: return None
-    return None
+OUTPUT_FILE = "site_content.json"
 
-portals = {}
-posts = 0
 
-def parse_text(text, date):
-    current, last = None, None
-    for line in text.split("\n"):
-        m = URL_RE.search(line)
-        if m:
-            p = norm_portal(m.group(0))
-            if p: current = p
-        for mm in MAC_RE.findall(line):
-            if not current: continue
-            mac = mm.upper().replace('-', ':')
-            macs = portals.setdefault(current, {})
-            if mac not in macs:
-                macs[mac] = {"mac": mac, "expiry": "", "date": date[:10]}
-            last = macs[mac]
-        e = EXP_RE.search(line)
-        if e and last is not None:
-            last["expiry"] = re.sub(r'\s+', ' ', e.group(1)).strip(" :➤-•")[:40]
+class TextExtractor(HTMLParser):
+    BLOCK_TAGS = {
+        "br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4",
+        "section", "article", "blockquote"
+    }
 
-def get_json(url):
-    for attempt in range(3):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+        if tag == "a" and attrs.get("href"):
+            self.links.append(attrs["href"])
+
+    def handle_endtag(self, tag):
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if data:
+            self.parts.append(data)
+
+    def result(self):
+        text = html.unescape("".join(self.parts))
+        text = re.sub(r"[ \t\r\f\v]+", " ", text)
+        text = re.sub(r" *\n *", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def fetch_json(url):
+    for attempt in range(1, RETRIES + 1):
         try:
             req = urllib.request.Request(url, headers=UA)
-            with urllib.request.urlopen(req, timeout=40) as r:
-                return json.loads(r.read().decode("utf-8", "replace"))
-        except Exception as e:
-            print("retry", url, e); time.sleep(3)
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+                charset = response.headers.get_content_charset() or "utf-8"
+                return json.loads(response.read().decode(charset, "replace"))
+        except urllib.error.HTTPError as exc:
+            # 400/404 commonly means the requested page is beyond the end.
+            if exc.code in (400, 404):
+                return None
+            print(f"[retry {attempt}/{RETRIES}] HTTP {exc.code}: {url}")
+        except Exception as exc:
+            print(f"[retry {attempt}/{RETRIES}] {url}: {exc}")
+        if attempt < RETRIES:
+            time.sleep(2 * attempt)
     return None
 
-# ---- Source 2: stbemuiptvcodes.com (WordPress) ----
-WP = "https://stbemuiptvcodes.com/wp-json/wp/v2/{}?per_page=100&page={}&_fields=modified,content"
-for kind in ("posts", "pages"):
+
+def parse_html_content(raw_html):
+    parser = TextExtractor()
+    try:
+        parser.feed(raw_html or "")
+        parser.close()
+    except Exception:
+        pass
+    return parser.result(), parser.links
+
+
+def absolute_links(links, base_url):
+    result = []
+    seen = set()
+    for link in links:
+        link = html.unescape(link.strip())
+        if not link or link.startswith(("#", "mailto:", "javascript:", "tel:")):
+            continue
+        absolute = urljoin(base_url, link)
+        parsed = urlparse(absolute)
+        if parsed.scheme not in ("http", "https"):
+            continue
+        if absolute not in seen:
+            seen.add(absolute)
+            result.append(absolute)
+    return result
+
+
+def wp_items(kind):
     page = 1
     while True:
-        data = get_json(WP.format(kind, page))
-        if not data or not isinstance(data, list): break
-        for p in data:
-            body = p.get("content", {}).get("rendered", "")
-            if not MAC_RE.search(body): continue
-            posts += 1
-            parse_text(clean(body), p.get("modified", ""))
-        if len(data) < 100: break
+        url = (
+            f"{WP_BASE}/{kind}?per_page={MAX_RESULTS}"
+            f"&page={page}&_fields=id,date,modified,link,slug,status,title,content"
+        )
+        data = fetch_json(url)
+        if not isinstance(data, list) or not data:
+            break
+
+        for item in data:
+            if item.get("status") not in (None, "publish"):
+                continue
+
+            title_html = item.get("title", {}).get("rendered", "")
+            title, _ = parse_html_content(title_html)
+
+            body_html = item.get("content", {}).get("rendered", "")
+            body, links = parse_html_content(body_html)
+
+            article_url = item.get("link", "")
+            yield {
+                "source": "wordpress",
+                "kind": kind[:-1] if kind.endswith("s") else kind,
+                "id": item.get("id"),
+                "title": title,
+                "url": article_url,
+                "slug": item.get("slug", ""),
+                "published": item.get("date", ""),
+                "modified": item.get("modified", ""),
+                "text": body,
+                "links": absolute_links(links, article_url or WP_BASE),
+            }
+
+        print(f"[WordPress] {kind}: page {page}, {len(data)} items")
+        if len(data) < MAX_RESULTS:
+            break
         page += 1
-        time.sleep(0.3)
-print("stbemu posts:", posts)
+        time.sleep(DELAY)
 
-now = datetime.now(timezone.utc)
-removed = 0
-for p in list(portals):
-    for mac in list(portals[p]):
-        d = parse_exp(portals[p][mac]["expiry"])
-        if d is not None and d < now:
-            del portals[p][mac]; removed += 1
-    if not portals[p]: del portals[p]
-print("expired removed:", removed)
 
-out = {
-    "source": "https://stbemuiptvcodes.com/",
-    "last_updated": datetime.now(timezone.utc).isoformat(),
-    "posts": posts,
-    "portals_count": len(portals),
-    "macs_count": sum(len(v) for v in portals.values()),
-    "portals": [{"portal": p, "macs": [[x["mac"], x["expiry"], x["date"]] for x in m.values()]} for p, m in
-                sorted(portals.items(), key=lambda kv: -len(kv[1]))],
-}
-with open("stbemu_portals.json", "w", encoding="utf-8") as f:
-    json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-print(posts, out["portals_count"], out["macs_count"])
+def blogger_items():
+    start_index = 1
+    while True:
+        data = fetch_json(BLOGGER_FEED.format(start_index))
+        if not isinstance(data, dict):
+            break
+
+        feed = data.get("feed", {})
+        entries = feed.get("entry", []) or []
+        if not entries:
+            break
+
+        for entry in entries:
+            content_html = entry.get("content", {}).get("$t", "")
+            body, links = parse_html_content(content_html)
+
+            title = entry.get("title", {}).get("$t", "")
+            article_url = ""
+            for link in entry.get("link", []):
+                if link.get("rel") == "alternate":
+                    article_url = link.get("href", "")
+                    break
+
+            yield {
+                "source": "blogger",
+                "kind": "post",
+                "id": entry.get("id", {}).get("$t", ""),
+                "title": html.unescape(title),
+                "url": article_url,
+                "published": entry.get("published", {}).get("$t", ""),
+                "modified": entry.get("updated", {}).get("$t", ""),
+                "text": body,
+                "links": absolute_links(links, article_url or
+                                        "https://stbstalker.alaaeldinee.com/"),
+            }
+
+        print(f"[Blogger] read {len(entries)} entries from index {start_index}")
+        start_index += len(entries)
+        if len(entries) < 150:
+            break
+        time.sleep(DELAY)
+
+
+def main():
+    items = []
+    seen = set()
+    errors = []
+
+    sources = [
+        ("WordPress posts", lambda: wp_items("posts")),
+        ("WordPress pages", lambda: wp_items("pages")),
+        ("Blogger posts", blogger_items),
+    ]
+
+    for label, factory in sources:
+        print(f"\n=== {label} ===")
+        try:
+            for item in factory():
+                identity = (
+                    item.get("source", ""),
+                    item.get("url") or item.get("id") or item.get("title", "")
+                )
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                items.append(item)
+        except Exception as exc:
+            errors.append({"source": label, "error": str(exc)})
+            print(f"[ERROR] {label}: {exc}")
+
+    items.sort(
+        key=lambda x: (x.get("modified") or x.get("published") or ""),
+        reverse=True
+    )
+
+    output = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "sources": [
+            "https://stbemuiptvcodes.com/",
+            "https://stbstalker.alaaeldinee.com/",
+        ],
+        "counts": {
+            "total_items": len(items),
+            "wordpress_posts": sum(
+                x["source"] == "wordpress" and x["kind"] == "post" for x in items
+            ),
+            "wordpress_pages": sum(
+                x["source"] == "wordpress" and x["kind"] == "page" for x in items
+            ),
+            "blogger_posts": sum(x["source"] == "blogger" for x in items),
+        },
+        "errors": errors,
+        "items": items,
+    }
+
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
+        json.dump(output, file, ensure_ascii=False, separators=(",", ":"))
+
+    print("\n=== DONE ===")
+    print(json.dumps(output["counts"], ensure_ascii=False, indent=2))
+    print(f"Saved: {OUTPUT_FILE}")
+    if errors:
+        print("Some endpoints could not be read; see the 'errors' field in JSON.")
+
+
+if __name__ == "__main__":
+    main()
